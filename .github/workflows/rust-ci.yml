@@ -24,10 +24,6 @@ jobs:
         --package tui-pty-e2e --package nori-harness --package nori-host-runtime
         --package nori-acp-host --package nori-config --package nori-tui
         --package nori-cli --package nori-auth-providers
-      UNIT_PACKAGES: >-
-        --package nori-harness --package nori-host-runtime
-        --package nori-acp-host --package nori-config --package nori-tui
-        --package nori-cli --package nori-auth-providers
 
     strategy:
       fail-fast: false
@@ -50,7 +46,6 @@ jobs:
           if ! command -v mold >/dev/null 2>&1; then
             echo "INSTALL_MOLD=true" >> "$GITHUB_ENV"
           fi
-          echo "nproc=$(nproc) clang=$(command -v clang || echo missing) mold=$(command -v mold || echo missing)"
 
       - name: Install mold
         if: env.INSTALL_MOLD == 'true'
@@ -100,9 +95,10 @@ jobs:
           cargo build -p mock-acp-agent -p nori-cli -p nori-tui \
             --bin mock_acp_agent --bin nori --bin nori-tui \
             --profile ci-test --target ${{ matrix.target }}
-          cargo nextest run --no-run --profile ci --cargo-profile ci-test \
-            --target ${{ matrix.target }} ${{ env.TEST_PACKAGES }}
-          du -sh target target/${{ matrix.target }}/ci-test || true
+          cargo metadata --format-version 1 > /tmp/cargo-meta.json
+          cargo nextest list --list-type binaries-only --message-format json \
+            --cargo-profile ci-test --target ${{ matrix.target }} \
+            ${{ env.TEST_PACKAGES }} > /tmp/binaries-meta.json
 
       - name: Run test suite and doctests
         if: matrix.task == 'test'
@@ -111,20 +107,24 @@ jobs:
           RUST_TEST_THREADS: "32"
         run: |
           set -euo pipefail
-          # Start the longest PTY integration binary immediately so critical path starts at t=0,
-          # while all remaining PTY tests, unit/integration packages, and doctests run concurrently.
-          cargo nextest run --profile ci-pty-slow --cargo-profile ci-test --target ${{ matrix.target }} \
-            --package tui-pty-e2e -E 'binary(queue_pause)' \
+          # Keep standard system /bin/sh ahead of runner shims so shell detection tests see /bin/sh.
+          export PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx '/run/gci-guest/shims' | paste -sd ':' -)"
+          echo "sh=$(command -v sh)"
+
+          # All three nextest invocations reuse prebuilt binaries metadata (zero Cargo lock contention),
+          # starting the longest PTY binary (queue_pause) immediately at t=0 alongside all other tests.
+          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/binaries-meta.json \
+            --profile ci-pty-slow -E 'package(tui-pty-e2e) & binary(queue_pause)' \
             > /tmp/nextest-pty-slow.log 2>&1 &
           pid_slow=$!
 
-          cargo nextest run --profile ci-pty-rest --cargo-profile ci-test --target ${{ matrix.target }} \
-            --package tui-pty-e2e -E 'not binary(queue_pause)' \
+          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/binaries-meta.json \
+            --profile ci-pty-rest -E 'package(tui-pty-e2e) & not binary(queue_pause)' \
             > /tmp/nextest-pty-rest.log 2>&1 &
           pid_rest=$!
 
-          cargo nextest run --profile ci-unit --cargo-profile ci-test --target ${{ matrix.target }} \
-            ${{ env.UNIT_PACKAGES }} \
+          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/binaries-meta.json \
+            --profile ci-unit -E 'not package(tui-pty-e2e)' \
             > /tmp/nextest-unit.log 2>&1 &
           pid_unit=$!
 
@@ -140,9 +140,9 @@ jobs:
           wait $pid_slow || rc=1
 
           echo "=== Unit & integration packages ==="
-          tail -n 30 /tmp/nextest-unit.log
+          tail -n 15 /tmp/nextest-unit.log
           echo "=== PTY tests (non-queue_pause) ==="
-          tail -n 30 /tmp/nextest-pty-rest.log
+          tail -n 15 /tmp/nextest-pty-rest.log
           echo "=== PTY tests (queue_pause) ==="
           cat /tmp/nextest-pty-slow.log
           echo "=== Doctests ==="
