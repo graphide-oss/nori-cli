@@ -19,15 +19,12 @@ jobs:
         working-directory: nori-rs
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: always
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
       SCCACHE_CACHE_SIZE: 4G
       TEST_PACKAGES: >-
         --package tui-pty-e2e --package nori-harness --package nori-host-runtime
-        --package nori-acp-host --package nori-config --package nori-tui
-        --package nori-cli --package nori-auth-providers
-      UNIT_PACKAGES: >-
-        --package nori-harness --package nori-host-runtime
         --package nori-acp-host --package nori-config --package nori-tui
         --package nori-cli --package nori-auth-providers
 
@@ -67,7 +64,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: nori-rs -> target
-          key: ${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/rust-toolchain.toml') }}-v2
+          key: ${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/rust-toolchain.toml') }}-v3
           add-rust-environment-hash-key: false
           cache-on-failure: true
           save-if: true
@@ -82,10 +79,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
+          key: sccache-v3-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
           restore-keys: |
-            sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-
-            sccache-${{ matrix.task }}-${{ matrix.target }}-
+            sccache-v3-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-
+            sccache-v3-${{ matrix.task }}-${{ matrix.target }}-
 
       - name: Enable sccache
         run: echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
@@ -99,7 +96,7 @@ jobs:
         if: matrix.task == 'lint'
         run: cargo clippy --target ${{ matrix.target }} --all-features -- -D warnings
 
-      # Test (pipelined build + parallel nextest execution)
+      # Test (2-stage pipelined build + parallel nextest execution)
       - name: Build and run test suite
         if: matrix.task == 'test'
         env:
@@ -111,7 +108,7 @@ jobs:
           export PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx '/run/gci-guest/shims' | paste -sd ':' -)"
 
           # Stage 1: build runtime binaries and the longest PTY binary (queue_pause),
-          # then launch queue_pause immediately so its 36.5s critical path overlaps all remaining builds.
+          # then launch queue_pause immediately so its 36.5s critical path overlaps Stage 2 compilation.
           cargo build -p mock-acp-agent -p nori-cli -p nori-tui \
             --bin mock_acp_agent --bin nori --bin nori-tui \
             --profile ci-test --target ${{ matrix.target }}
@@ -125,23 +122,19 @@ jobs:
             > /tmp/nextest-pty-slow.log 2>&1 &
           pid_slow=$!
 
-          # Stage 2: build all remaining tui-pty-e2e binaries and start them right away.
+          # Stage 2: single unified build of all 8 TEST_PACKAGES (no feature-unification mismatch),
+          # then launch remaining PTY tests, unit/integration tests, and doctests concurrently.
           cargo nextest list --list-type binaries-only --message-format json \
             --cargo-profile ci-test --target ${{ matrix.target }} \
-            --package tui-pty-e2e > /tmp/pty-all-meta.json
+            ${{ env.TEST_PACKAGES }} > /tmp/all-meta.json
 
-          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/pty-all-meta.json \
-            --profile ci-pty-rest -E 'not binary(queue_pause)' \
+          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/all-meta.json \
+            --profile ci-pty-rest -E 'package(tui-pty-e2e) & not binary(queue_pause)' \
             > /tmp/nextest-pty-rest.log 2>&1 &
           pid_rest=$!
 
-          # Stage 3: build and run the remaining 7 workspace packages plus doctests concurrently.
-          cargo nextest list --list-type binaries-only --message-format json \
-            --cargo-profile ci-test --target ${{ matrix.target }} \
-            ${{ env.UNIT_PACKAGES }} > /tmp/unit-meta.json
-
-          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/unit-meta.json \
-            --profile ci-unit \
+          cargo nextest run --cargo-metadata /tmp/cargo-meta.json --binaries-metadata /tmp/all-meta.json \
+            --profile ci-unit -E 'not package(tui-pty-e2e)' \
             > /tmp/nextest-unit.log 2>&1 &
           pid_unit=$!
 
@@ -182,7 +175,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
+          key: sccache-v3-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
 
       - name: Upload test timings
         if: matrix.task == 'test' && !cancelled()
