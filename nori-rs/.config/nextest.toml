@@ -27,7 +27,7 @@ path = "junit.xml"
 
 [profile.ci-pty-slow]
 fail-fast = false
-test-threads = 16
+test-threads = 6
 slow-timeout = { period = "15s", terminate-after = 4 }
 
 [profile.ci-pty-slow.junit]
@@ -35,7 +35,7 @@ path = "junit-pty-slow.xml"
 
 [profile.ci-pty-rest]
 fail-fast = false
-test-threads = 48
+test-threads = 28
 slow-timeout = { period = "15s", terminate-after = 4 }
 
 [profile.ci-pty-rest.junit]
@@ -43,7 +43,7 @@ path = "junit-pty-rest.xml"
 
 [profile.ci-unit]
 fail-fast = false
-test-threads = 32
+test-threads = 16
 slow-timeout = { period = "15s", terminate-after = 4 }
 
 [profile.ci-unit.junit]

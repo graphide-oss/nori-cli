@@ -20,6 +20,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 4G
       TEST_PACKAGES: >-
         --package tui-pty-e2e --package nori-harness --package nori-host-runtime
         --package nori-acp-host --package nori-config --package nori-tui
@@ -41,14 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup faster linker
-        run: |
-          if ! command -v mold >/dev/null 2>&1; then
-            echo "INSTALL_MOLD=true" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install mold
-        if: env.INSTALL_MOLD == 'true'
+      - name: Setup mold linker
         uses: rui314/setup-mold@v1
 
       - name: Install Rust 1.90
@@ -68,15 +63,28 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: nori-rs -> target
-          key: ${{ matrix.task }}-${{ matrix.target }}-v1
+          key: ${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/rust-toolchain.toml') }}-v2
+          add-rust-environment-hash-key: false
           cache-on-failure: true
           save-if: true
 
-      - name: Install cargo-nextest
-        if: matrix.task == 'test'
+      - name: Install build tools
         uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2
         with:
-          tool: cargo-nextest@0.9
+          tool: ${{ matrix.task == 'test' && 'sccache,cargo-nextest@0.9' || 'sccache' }}
+
+      - name: Restore sccache
+        id: sccache_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-
+            sccache-${{ matrix.task }}-${{ matrix.target }}-
+
+      - name: Enable sccache
+        run: echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
       # Lint
       - name: cargo fmt
@@ -92,24 +100,25 @@ jobs:
         if: matrix.task == 'test'
         run: |
           set -euo pipefail
+          cargo metadata --format-version 1 > /tmp/cargo-meta.json &
+          pid_meta=$!
           cargo build -p mock-acp-agent -p nori-cli -p nori-tui \
             --bin mock_acp_agent --bin nori --bin nori-tui \
             --profile ci-test --target ${{ matrix.target }}
-          cargo metadata --format-version 1 > /tmp/cargo-meta.json
           cargo nextest list --list-type binaries-only --message-format json \
             --cargo-profile ci-test --target ${{ matrix.target }} \
             ${{ env.TEST_PACKAGES }} > /tmp/binaries-meta.json
+          wait $pid_meta
 
       - name: Run test suite and doctests
         if: matrix.task == 'test'
         env:
           MOCK_ACP_AGENT_BIN: ${{ github.workspace }}/nori-rs/target/${{ matrix.target }}/ci-test/mock_acp_agent
-          RUST_TEST_THREADS: "32"
+          RUST_TEST_THREADS: "16"
         run: |
           set -euo pipefail
           # Keep standard system /bin/sh ahead of runner shims so shell detection tests see /bin/sh.
           export PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx '/run/gci-guest/shims' | paste -sd ':' -)"
-          echo "sh=$(command -v sh)"
 
           # All three nextest invocations reuse prebuilt binaries metadata (zero Cargo lock contention),
           # starting the longest PTY binary (queue_pause) immediately at t=0 alongside all other tests.
@@ -149,6 +158,24 @@ jobs:
           cat /tmp/doctests.log
 
           exit $rc
+
+      - name: Check sccache stats
+        id: sccache_stats
+        if: always() && !cancelled()
+        run: |
+          stats="$(sccache --show-stats 2>&1 || true)"
+          echo "$stats"
+          du -sh "${{ github.workspace }}/.sccache" 2>/dev/null || true
+          misses="$(echo "$stats" | awk '/^Cache misses[[:space:]]+[0-9]+$/ {print $3; exit}')"
+          echo "misses=${misses:-1}" >> "$GITHUB_OUTPUT"
+
+      - name: Save sccache
+        if: always() && !cancelled() && steps.sccache_stats.outputs.misses != '0'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ matrix.task }}-${{ matrix.target }}-${{ hashFiles('nori-rs/Cargo.lock', 'nori-rs/rust-toolchain.toml') }}-${{ github.run_id }}
 
       - name: Upload test timings
         if: matrix.task == 'test' && !cancelled()
