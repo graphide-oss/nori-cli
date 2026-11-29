@@ -24,3 +24,27 @@ slow-timeout = { period = "15s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[profile.ci-pty-slow]
+fail-fast = false
+test-threads = 16
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[profile.ci-pty-slow.junit]
+path = "junit-pty-slow.xml"
+
+[profile.ci-pty-rest]
+fail-fast = false
+test-threads = 48
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[profile.ci-pty-rest.junit]
+path = "junit-pty-rest.xml"
+
+[profile.ci-unit]
+fail-fast = false
+test-threads = 32
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[profile.ci-unit.junit]
+path = "junit-unit.xml"
